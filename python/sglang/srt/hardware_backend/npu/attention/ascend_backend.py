@@ -2057,9 +2057,21 @@ class AscendAttnBackend(AttentionBackend):
         layer,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        *,
+        draft_decode=False,
     ):
-        if self.qk_rope_head_dim == 0 and (
-            packed_kv.dtype == torch.int8 or is_npu_arch35()
+        use_fp8_draft_reader = (
+            draft_decode
+            and self.is_draft_worker
+            and self.qk_rope_head_dim == 64
+            and packed_kv.dtype == torch.float8_e4m3fn
+        )
+        if use_fp8_draft_reader and not getattr(self, "_fp8_draft_reader_logged", False):
+            logger.info("Using AscendC packed FP8 sparse reader for draft decode")
+            self._fp8_draft_reader_logged = True
+        if use_fp8_draft_reader or (
+            self.qk_rope_head_dim == 0
+            and (packed_kv.dtype == torch.int8 or is_npu_arch35())
         ):
             from sgl_kernel_npu.operators.attention import (
                 kv_quant_sparse_flash_attention,
@@ -2083,7 +2095,7 @@ class AscendAttnBackend(AttentionBackend):
                     device=q_nope.device, dtype=torch.int32
                 ),
                 scale_value=layer.scaling,
-                return_softmax_lse=False,
+                **({} if use_fp8_draft_reader else {"return_softmax_lse": False}),
             )
             return output
 
@@ -2359,6 +2371,7 @@ class AscendAttnBackend(AttentionBackend):
                     layer,
                     actual_seq_qlen,
                     actual_seq_lengths_kv,
+                    draft_decode=forward_batch.forward_mode.is_decode(),
                 )
             else:
                 attn_out = self._forward_unquantized_sparse(
