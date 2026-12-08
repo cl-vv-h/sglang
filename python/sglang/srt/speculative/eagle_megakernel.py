@@ -67,6 +67,35 @@ class EagleDraftRuntime:
     ) -> tuple:
         return stock()
 
+    def owns_draft_round(
+        self,
+        *,
+        runner: EAGLEDraftCudaGraphRunner,
+        forward_batch: ForwardBatch,
+    ) -> bool:
+        """Whether this round's draft steps run outside the host's draft graph.
+
+        A True verdict makes the draft runner decline its own graph, so the
+        worker drives draft_forward step by step and run_draft_step gets to run
+        each step's model forward. Called once per round, never while capturing.
+        """
+        return False
+
+    def run_draft_step(
+        self,
+        *,
+        runner: Any,
+        forward_batch: ForwardBatch,
+        stock: Callable[[], Any],
+    ) -> Any:
+        """One draft step's logits output, in place of the draft model's forward.
+
+        ``runner`` is the draft model runner. Runs both eagerly and while the
+        host captures its own draft graph, so an implementation that runs its
+        own steps must not do so inside a capture.
+        """
+        return stock()
+
     def replay_draft_graph(
         self,
         *,
