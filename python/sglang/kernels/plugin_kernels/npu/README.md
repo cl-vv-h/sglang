@@ -48,3 +48,17 @@ A successful replay returns the seed and recurrent token IDs in a tensor of
 shape `[batch_size, speculative_num_steps]` for the standard EAGLE verify path.
 Prefill and draft extend use native execution. The Ascend provider enables
 fused draft decode when `SGLANG_NPU_FUSE_DRAFT_DECODE=1`. Its default is `0`.
+
+A provider that runs each draft step itself instead of replaying one fused
+graph overrides two declarative slots on `EagleDraftRuntime`:
+
+- `owns_draft_round(*, runner, forward_batch) -> bool` (default `False`) is
+  called from `EAGLEDraftCudaGraphRunner.can_run_graph`; returning true makes
+  the runner decline its own draft graph for that round, so the worker drives
+  `draft_forward` step by step.
+- `run_draft_step(*, runner, forward_batch, stock) -> Any` (default
+  `stock()`) replaces one step's model forward inside `draft_forward` and
+  returns its logits output; the host keeps the loop, logits processing and
+  sampling. `stock()` is the host's own forward. The slot runs both eagerly and
+  while the host captures its draft graph, so a provider that does its own
+  device work must answer `stock()` during capture.
