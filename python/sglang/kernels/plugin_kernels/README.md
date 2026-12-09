@@ -34,9 +34,10 @@ srt/kernel_plugins/          # SGLang's integration
 A library registers its specs through the `sglang.srt.plugins` entry point.
 With its server flag set, `srt/kernel_plugins/<hardware>/binding.py`:
 - checks the spec against the resolved configuration at argument resolution,
-  before the weights load, and stops the server listing every reason it cannot
-  serve (a provider may instead check only the pure-configuration subset at
-  resolution and finish the check when the spec is prepared);
+  before the weights load. A provider may stop the server listing every reason
+  it cannot serve, or (as the NPU provider does) only check the
+  pure-configuration subset there, log a warning, and finish the check when the
+  spec is prepared, where a decline keeps the host's native path;
 - builds the spec once the model is prepared;
 - replaces that model's forward for the steps the spec covers; every other step
   runs the model's own forward.
