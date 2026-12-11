@@ -2062,7 +2062,19 @@ class AscendAttnBackend(AttentionBackend):
             topk_indices = topk_indices.unflatten(0, (batch_size, -1))
             actual_seq_qlen = bsnd_query_lengths
             layout_query = "BSND"
-        attn_out, _, _ = torch_npu.npu_sparse_flash_attention(
+        sparse_attention = torch_npu.npu_sparse_flash_attention
+        if (
+            bsnd_query_lengths is not None
+            and q_nope.shape[1:] == (5, 8, 512)
+            and topk_indices.shape[-1] == 2051
+            and self.qk_rope_head_dim == 0
+            and get_bool_env_var("SGLANG_NPU_DSA_COALESCED_DMA")
+        ):
+            from cann_ops_transformer_glm53sfa import (
+                sparse_flash_attention as sparse_attention,
+            )
+
+        attn_out, _, _ = sparse_attention(
             query=q_nope,
             key=k_nope,
             value=k_nope,
