@@ -3,10 +3,10 @@
 import unittest
 
 import torch
-
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
+    _npu_sharded_target_tokens,
     gather_full_logits,
     key_splits,
     keys_to_tokens,
@@ -24,11 +24,50 @@ VOCAB = 248320
 class _FakeGroup:
     """all_gather_into_tensor over shards held on one device, rank order."""
 
-    def __init__(self, shards):
+    def __init__(self, shards, rank=None):
         self.shards, self.world_size = shards, len(shards)
+        self.rank = rank
 
     def all_gather_into_tensor(self, output, input):
+        if self.rank is not None:
+            torch.testing.assert_close(
+                input, self.shards[self.rank].reshape(-1), equal_nan=True
+            )
         output.copy_(torch.cat([s.reshape(-1) for s in self.shards]))
+
+
+class TestNpuShardedGreedy(CustomTestCase):
+    def test_matches_argmax_with_ties_and_padding(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                full = torch.tensor(
+                    [
+                        [0, 2, 2, 2, 0],
+                        [-2, -1, -3, -4, 8],
+                        [-0.0, 0.0, 0.0, -0.0, 0.0],
+                        [0, float("nan"), 1, float("nan"), 2],
+                        [0, float("inf"), 1, float("inf"), 2],
+                    ],
+                    dtype=dtype,
+                )
+                padded = torch.nn.functional.pad(full, (0, 1), value=100)
+                logits = list(padded.split(3, dim=-1))
+                shard_groups = []
+                for rank, shard in enumerate(logits):
+                    valid = shard[:, : min(3, 5 - 3 * rank)]
+                    local = valid.float().max(dim=-1, keepdim=True)
+                    shard_groups.append(
+                        torch.cat(
+                            (local.values, (local.indices + 3 * rank).float()), -1
+                        )
+                    )
+                expected = torch.argmax(full.float(), dim=-1)
+                for rank, shard in enumerate(logits):
+                    meta = VocabShard(start=rank * 3, valid=3 - rank, vocab_size=5)
+                    result = _npu_sharded_target_tokens(
+                        shard, meta, _FakeGroup(shard_groups, rank)
+                    )
+                    torch.testing.assert_close(result, expected)
 
 
 def _sharded_tokens(full, tp, split=False):

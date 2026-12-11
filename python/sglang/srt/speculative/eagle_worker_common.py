@@ -16,6 +16,7 @@ from sglang.kernels.ops.speculative.eagle import (
 )
 from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.speculative import build_compact_chain_tree
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
@@ -78,19 +79,21 @@ def bind_eagle_runtime_hooks(
     processors = [
         module for module in model.modules() if isinstance(module, LogitsProcessor)
     ]
-    if (
-        supports_sharded_verify
-        and type(model).__name__ in _SHARDED_VERIFY_TARGET_MODEL_CLASSES
-        and len(processors) == 1
-    ):
+    model_class = type(model).__name__
+    supported_model = (
+        model_class == "Glm5NextForConditionalGeneration"
+        if _is_npu
+        else model_class in _SHARDED_VERIFY_TARGET_MODEL_CLASSES
+    )
+    if supports_sharded_verify and supported_model and len(processors) == 1:
         # Only callers whose post-verify consumer understands the shard marker
         # and validated outer target models opt in. Exact class-name matching
         # deliberately excludes MTP draft models and unvalidated subclasses.
         processors[0].enable_sharded_verify(
             # A provider's local keys; the stock policy declines every
             # temperature row.
-            temperature_keys=hooks.local_keys
-            is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
+            temperature_keys=not _is_npu
+            and hooks.local_keys is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
         )
     return hooks
 
@@ -466,7 +469,23 @@ def build_eagle_verify_input(
     bs = batch.seq_lens.shape[0]
     target_attn_backend = target_worker.model_runner.attn_backend
     verify_mask = target_attn_backend.verify_mask
-    if verify_mask is None:
+    is_chain = (
+        topk == 1
+        and num_draft_tokens == num_steps + 1
+        and draft_tokens.shape == (bs, num_steps)
+    )
+    compact_chain_mask = (
+        _is_npu
+        and is_chain
+        and num_draft_tokens in (5, 6)
+        and verify_mask is None
+        and target_attn_backend.supports_compact_chain_verify
+        # Two-batch overlap splits the mask using prefix-inclusive offsets.
+        and not target_worker.model_runner.server_args.enable_two_batch_overlap
+    )
+    if compact_chain_mask:
+        tree_mask_buf, mask_mode, fill_mask = None, TreeMaskMode.QLEN_ONLY, False
+    elif verify_mask is None:
         tree_mask_buf, mask_mode, fill_mask = None, tree_mask_mode, True
     else:
         mask_mode, fill_mask = verify_mask.mode, verify_mask.is_read
@@ -484,11 +503,14 @@ def build_eagle_verify_input(
 
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
-    if (
+    if compact_chain_mask:
+        # AscendC build_tree's QLEN_ONLY layout has a row-addressing defect.
+        tree_outputs = build_compact_chain_tree(
+            draft_input.bonus_tokens, draft_tokens, batch.seq_lens
+        )
+    elif (
         batch.seq_lens.is_cuda
-        and topk == 1
-        and num_draft_tokens == num_steps + 1
-        and draft_tokens.shape == (bs, num_steps)
+        and is_chain
         and mask_mode == TreeMaskMode.QLEN_ONLY
     ):
         tree_outputs = build_chain_tree(
@@ -544,6 +566,7 @@ def build_eagle_verify_input(
         draft_probs=draft_probs,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
+        compact_chain_mask=compact_chain_mask,
     )
 
 
@@ -691,8 +714,11 @@ def run_eagle_verify(
         VerifyRows.tree(
             verify_input,
             full_mask=(
-                attn_verify_mask is None
-                or attn_verify_mask.mode == TreeMaskMode.FULL_MASK
+                not verify_input.compact_chain_mask
+                and (
+                    attn_verify_mask is None
+                    or attn_verify_mask.mode == TreeMaskMode.FULL_MASK
+                )
             ),
         ),
     )
