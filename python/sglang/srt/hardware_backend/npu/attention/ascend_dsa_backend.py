@@ -13,7 +13,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnMultiStepDraftBackend,
     ForwardMetadata,
 )
-from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.kpool_plan import (
     KPoolExtendPlan,
@@ -156,7 +156,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             and key.shape[2:] == (1, 512)
             and key.dtype == torch.bfloat16
             and self.qk_rope_head_dim == 0
-            and is_npu_arch35()
+            and (is_npu_arch35() or is_npu_arch22())
             and hasattr(torch.ops.npu, "sgl_sparse_flash_attention")
         ):
             from sgl_kernel_npu.operators.attention import sparse_flash_attention
@@ -195,7 +195,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             and self.dsa_index_kpool > 1
             and self.qk_rope_head_dim == 0
             and self.kv_cache_dtype == torch.bfloat16
-            and is_npu_arch35()
+            and (is_npu_arch35() or is_npu_arch22())
         ):
             # Stock verification uses the complete fixed-width Q row count
             # even for padded slots. BSND needs per-request lengths, not ends.
@@ -501,7 +501,7 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
             and not attention.use_flash_mla
             and not attention.use_paged_mtp
             and not attention.use_quant_flash_attn
-            and is_npu_arch35()
+            and (is_npu_arch35() or is_npu_arch22())
         )
 
     def init_forward_metadata_out_graph(

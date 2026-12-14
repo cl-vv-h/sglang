@@ -103,6 +103,42 @@ def _indexer(metadata):
 
 
 class TestSparseAttentionDispatch(CustomTestCase):
+    def test_arch22_coalesced_dispatch_and_fallback(self):
+        backend = object.__new__(AscendDSAAttnBackend)
+        backend.qk_rope_head_dim = 0
+        query = torch.zeros((2, 6, 8, 512), dtype=torch.bfloat16)
+        key = torch.zeros((4, 64, 1, 512), dtype=torch.bfloat16)
+        indices = torch.zeros((2, 6, 1, 257), dtype=torch.int32)
+        native, candidate = MagicMock(), MagicMock()
+        module = _module(
+            "sgl_kernel_npu.operators.attention", sparse_flash_attention=candidate
+        )
+        with (
+            patch.object(dsa_mod, "is_npu_arch22", return_value=True),
+            patch.object(dsa_mod, "is_npu_arch35", return_value=False),
+            patch.object(
+                ascend_mod.torch_npu, "npu_sparse_flash_attention", native, create=True
+            ),
+            patch.dict(sys.modules, {module.__name__: module}),
+            patch.object(
+                torch.ops, "npu", SimpleNamespace(sgl_sparse_flash_attention=object())
+            ),
+        ):
+            with dsa_mod.envs.SGLANG_NPU_DSA_COALESCED_DMA.override(True):
+                self.assertIs(
+                    backend._get_unquantized_sparse_attention(
+                        query, key, indices, "BSND"
+                    ),
+                    candidate,
+                )
+            with dsa_mod.envs.SGLANG_NPU_DSA_COALESCED_DMA.override(False):
+                self.assertIs(
+                    backend._get_unquantized_sparse_attention(
+                        query, key, indices, "BSND"
+                    ),
+                    native,
+                )
+
     def test_bsnd_verify_dispatch(self):
         backend = object.__new__(AscendDSAAttnBackend)
         backend.qk_rope_head_dim = 0
@@ -912,6 +948,33 @@ class TestInitAndGetIndexer(CustomTestCase):
                                 )
                             )
 
+    def test_arch22_bsnd_metadata(self):
+        backend = _make_backend(kpool=4, page_size=128, drafts=6)
+        backend.dsa_dcp_target = False
+        backend.qk_rope_head_dim = 0
+        backend.kv_cache_dtype = torch.bfloat16
+        backend.is_draft_worker = False
+        base = AscendDSAForwardMetadata(
+            actual_seq_lengths_q=torch.arange(1, 9, dtype=torch.int32)
+        )
+        with (
+            patch.object(dsa_mod, "is_npu_arch22", return_value=True),
+            patch.object(dsa_mod, "is_npu_arch35", return_value=False),
+            dsa_mod.envs.SGLANG_NPU_DSA_VERIFY_BSND.override(True),
+            patch.object(
+                AscendAttnBackend, "_init_cuda_graph_metadata", return_value=base
+            ),
+        ):
+            meta = backend._init_cuda_graph_metadata(
+                8, ForwardMode.TARGET_VERIFY, torch.ones(8, dtype=torch.int32)
+            )
+        self.assertTrue(
+            torch.equal(
+                meta.dsa_verify_bsnd_query_lengths,
+                torch.full((8,), 6, dtype=torch.int32),
+            )
+        )
+
     def test_get_indexer_metadata_returns_adapter(self):
         backend = _make_backend()
         backend.forward_metadata = AscendDSAForwardMetadata(page_size=1)
@@ -929,7 +992,7 @@ class TestInitAndGetIndexer(CustomTestCase):
 
 
 class TestFusedDraftMetadataDispatch(CustomTestCase):
-    def make_backend(self, steps, drafts, topk=1):
+    def make_backend(self, steps, drafts, topk=1, arch22=False):
         model_runner = SimpleNamespace(
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(model_type="glm5_next_text")
@@ -964,10 +1027,17 @@ class TestFusedDraftMetadataDispatch(CustomTestCase):
                 "backend_cls",
                 MagicMock(side_effect=make_attention),
             ),
-            patch.object(dsa_mod, "is_npu_arch35", return_value=True),
+            patch.object(dsa_mod, "is_npu_arch22", return_value=arch22),
+            patch.object(dsa_mod, "is_npu_arch35", return_value=not arch22),
             dsa_mod.envs.SGLANG_NPU_DSA_FUSED_DRAFT_METADATA.override(True),
         ):
             return AscendDSAAttnMultiStepDraftBackend(model_runner, topk, steps)
+
+    def test_arch22_fused_metadata_dispatch(self):
+        self.assertTrue(self.make_backend(4, 5, arch22=True)._fused_draft_metadata)
+        self.assertFalse(
+            self.make_backend(4, 5, topk=2, arch22=True)._fused_draft_metadata
+        )
 
     def test_capture_replay_uses_only_backends_with_draft_forward(self):
         refresh = MagicMock()
